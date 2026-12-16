@@ -123,6 +123,7 @@ export interface DataLoadJobPayload {
 }
 
 export interface ImportStoragePort {
+  prepareCompany?(companyId: string): Promise<void>;
   ensureSupplier(companyId: string, name: string): Promise<{ id: string; created: boolean }>;
   ensureItem(
     companyId: string,
@@ -137,7 +138,12 @@ export interface ImportStoragePort {
       packLabel: string;
       unitsPerPack: number;
     },
-  ): Promise<{ id: string; created: boolean }>;
+  ): Promise<{ id: string; created: boolean; variantCreated?: boolean }>;
+  ensureItemSupplier?(
+    companyId: string,
+    itemId: string,
+    supplierId: string,
+  ): Promise<void>;
   ensureBatch(
     companyId: string,
     input: {
@@ -160,6 +166,7 @@ export interface ImportStoragePort {
       sourceRowNumber: number;
     },
   ): Promise<{ posted: boolean }>;
+  commitRun?(companyId: string): Promise<void>;
   saveJobReport(report: ImportJobReport): Promise<void>;
   getJobReport(companyId: string, jobId: string): Promise<ImportJobReport | null>;
   listJobReports(companyId: string): Promise<ImportReportSummary[]>;

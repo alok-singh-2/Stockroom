@@ -1,6 +1,8 @@
 import 'dotenv/config';
 import path from 'node:path';
 import { QueueEvents } from 'bullmq';
+import { createPrismaClient } from '../lib/prisma';
+import { bootstrapGreenkettleCompany } from '../modules/data-loader/bootstrapGreenkettle';
 import {
   createDataLoaderQueue,
   createRedisConnection,
@@ -8,7 +10,7 @@ import {
   enqueueDataLoadJob,
 } from '../modules/data-loader/importQueue';
 import { createDataLoaderWorker } from '../modules/data-loader/importWorker';
-import { InMemoryImportStorage } from '../modules/data-loader/inMemoryStorage';
+import { PrismaImportStorage } from '../modules/data-loader/prismaStorage';
 
 async function main() {
   const filePath = path.resolve(
@@ -18,11 +20,14 @@ async function main() {
   const reportDir = path.resolve(process.cwd(), process.env.IMPORT_REPORT_DIR ?? '../reports');
   const referenceDate = process.env.IMPORT_REFERENCE_DATE ?? '2026-12-15';
 
+  const { prisma, pool } = createPrismaClient();
+  const { companyId, loaderUserId } = await bootstrapGreenkettleCompany(prisma);
+  const storage = new PrismaImportStorage(prisma);
+
   const queueConn = createRedisConnection();
   const workerConn = createRedisConnection();
   const eventsConn = createRedisConnection();
 
-  const storage = new InMemoryImportStorage();
   const queue = createDataLoaderQueue(queueConn);
   const queueEvents = new QueueEvents(DATA_LOADER_QUEUE_NAME, {
     connection: eventsConn as unknown as import('bullmq').ConnectionOptions,
@@ -36,27 +41,28 @@ async function main() {
 
   try {
     const job1 = await enqueueDataLoadJob(queue, {
-      jobId: `bullmq-run1-${ts}`,
-      companyId: 'greenkettle',
+      jobId: `pg-bullmq-run1-${ts}`,
+      companyId,
       filePath,
-      performedBy: 'pratik.singh',
+      performedBy: loaderUserId,
       referenceDate,
       reportDir,
     });
-    const res1 = await job1.waitUntilFinished(queueEvents, 60_000);
-    console.log('BullMQ Job 1 finished:', res1.report.summary);
+    const res1 = await job1.waitUntilFinished(queueEvents, 120_000);
+    console.log('BullMQ + Postgres Job 1 finished:', res1.report.summary);
+    console.log('Postgres Snapshot after Job 1:', await storage.getDbSnapshotCounts(companyId));
 
     const job2 = await enqueueDataLoadJob(queue, {
-      jobId: `bullmq-run2-${ts}`,
-      companyId: 'greenkettle',
+      jobId: `pg-bullmq-run2-${ts}`,
+      companyId,
       filePath,
-      performedBy: 'pratik.singh',
+      performedBy: loaderUserId,
       referenceDate,
       reportDir,
     });
-    const res2 = await job2.waitUntilFinished(queueEvents, 60_000);
-    console.log('BullMQ Job 2 finished:', res2.report.summary);
-    console.log('Snapshot after Job 2:', storage.getSnapshotCounts('greenkettle'));
+    const res2 = await job2.waitUntilFinished(queueEvents, 120_000);
+    console.log('BullMQ + Postgres Job 2 finished:', res2.report.summary);
+    console.log('Postgres Snapshot after Job 2:', await storage.getDbSnapshotCounts(companyId));
   } finally {
     await worker.close();
     await queueEvents.close();
@@ -64,6 +70,8 @@ async function main() {
     await queueConn.quit();
     await workerConn.quit();
     await eventsConn.quit();
+    await prisma.$disconnect();
+    await pool.end();
   }
 }
 

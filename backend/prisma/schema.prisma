@@ -242,3 +242,75 @@ model ItemVariant {
   @@unique([companyId, itemId, packLabel])
   @@index([companyId, itemId])
 }
+
+enum ImportJobStatus {
+  QUEUED
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum ImportRowOutcome {
+  LOADED
+  CORRECTED
+  SKIPPED
+}
+
+model ImportJob {
+  id                         String             @id
+  companyId                  String             @map("company_id")
+  fileName                   String             @map("file_name")
+  fileFingerprint            String             @map("file_fingerprint")
+  referenceDate              String             @map("reference_date")
+  status                     ImportJobStatus    @default(COMPLETED)
+  totalRows                  Int                @default(0) @map("total_rows")
+  loadedCount                Int                @default(0) @map("loaded_count")
+  correctedCount             Int                @default(0) @map("corrected_count")
+  skippedCount               Int                @default(0) @map("skipped_count")
+  suppliersUpserted          Int                @default(0) @map("suppliers_upserted")
+  itemsUpserted              Int                @default(0) @map("items_upserted")
+  batchesUpserted            Int                @default(0) @map("batches_upserted")
+  movementsPosted            Int                @default(0) @map("movements_posted")
+  movementsSkippedIdempotent Int                @default(0) @map("movements_skipped_idempotent")
+  performedBy                String             @map("performed_by")
+  reportCsvPath              String?            @map("report_csv_path")
+  errorMessage               String?            @map("error_message")
+  createdAt                  DateTime           @default(now()) @map("created_at")
+  completedAt                DateTime?          @map("completed_at")
+  stagingRows                ImportStagingRow[]
+
+  @@unique([companyId, id])
+  @@index([companyId, fileFingerprint])
+  @@map("import_jobs")
+}
+
+model ImportStagingRow {
+  id                    String           @id @default(cuid())
+  companyId             String           @map("company_id")
+  importJobId           String           @map("import_job_id")
+  rowNumber             Int              @map("row_number")
+  excelRowNum           Int              @map("excel_row_num")
+  itemName              String           @map("item_name")
+  genericName           String?          @map("generic_name")
+  canonicalSupplier     String           @map("canonical_supplier")
+  canonicalManufacturer String           @map("canonical_manufacturer")
+  barcode               String?
+  packLabel             String?          @map("pack_label")
+  baseUnit              String?          @map("base_unit")
+  unitsPerPack          Int?             @map("units_per_pack")
+  schedule              String           @default("NONE")
+  expiryDate            String?          @map("expiry_date")
+  costPerPack           Decimal?         @map("cost_per_pack") @db.Decimal(12, 2)
+  costPerBaseUnit       Decimal?         @map("cost_per_base_unit") @db.Decimal(12, 4)
+  totalOpeningBaseUnits Int              @default(0) @map("total_opening_base_units")
+  outcome               ImportRowOutcome
+  alreadyLoaded         Boolean          @default(false) @map("already_loaded")
+  corrections           Json
+  reasons               Json
+  createdAt             DateTime         @default(now()) @map("created_at")
+
+  importJob ImportJob @relation(fields: [companyId, importJobId], references: [companyId, id], onDelete: Cascade)
+
+  @@unique([companyId, importJobId, rowNumber])
+  @@map("import_staging_rows")
+}

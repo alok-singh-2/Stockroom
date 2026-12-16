@@ -1,7 +1,10 @@
 import 'dotenv/config';
 import path from 'node:path';
 import express from 'express';
+import { createPrismaClient } from './lib/prisma';
+import { bootstrapGreenkettleCompany } from './modules/data-loader/bootstrapGreenkettle';
 import { InMemoryImportStorage } from './modules/data-loader/inMemoryStorage';
+import { PrismaImportStorage } from './modules/data-loader/prismaStorage';
 import { AuthenticatedRequest, createDataLoaderRouter } from './modules/data-loader/router';
 
 const PORT = Number(process.env.PORT ?? 3000);
@@ -12,17 +15,31 @@ const DEFAULT_FILE_PATH = path.resolve(
 const REPORT_DIR = path.resolve(__dirname, '../../reports');
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
 
-export function createApp() {
+export async function createApp() {
   const app = express();
-  const storage = new InMemoryImportStorage();
+  const usePostgres = Boolean(process.env.DATABASE_URL) && process.env.USE_IN_MEMORY !== 'true';
+
+  let storage: InMemoryImportStorage | PrismaImportStorage;
+  let companyId = 'greenkettle';
+  let userId = 'pratik.singh';
+
+  if (usePostgres) {
+    const { prisma } = createPrismaClient();
+    const boot = await bootstrapGreenkettleCompany(prisma);
+    companyId = boot.companyId;
+    userId = boot.loaderUserId;
+    storage = new PrismaImportStorage(prisma);
+  } else {
+    storage = new InMemoryImportStorage();
+  }
 
   app.use(express.json());
 
   // Local preview auth stub until Alok's auth middleware (POST /api/v1/auth/login) lands
   app.use((req, _res, next) => {
     (req as AuthenticatedRequest).auth = {
-      userId: 'pratik.singh',
-      companyId: 'greenkettle',
+      userId,
+      companyId,
       role: 'WAREHOUSE_MANAGER',
     };
     next();
@@ -32,12 +49,17 @@ export function createApp() {
     res.json({
       status: 'ok',
       service: 'stockroom-backend',
-      companyId: 'greenkettle',
+      storage: usePostgres ? 'postgresql' : 'in-memory',
+      companyId,
     });
   });
 
-  app.get('/api/v1/imports/snapshot', (_req, res) => {
-    res.json(storage.getSnapshotCounts('greenkettle'));
+  app.get('/api/v1/imports/snapshot', async (_req, res) => {
+    if (storage instanceof PrismaImportStorage) {
+      res.json(await storage.getDbSnapshotCounts(companyId));
+      return;
+    }
+    res.json(storage.getSnapshotCounts(companyId));
   });
 
   app.use(
@@ -59,8 +81,14 @@ export function createApp() {
 }
 
 if (require.main === module) {
-  const app = createApp();
-  app.listen(PORT, () => {
-    console.log(`StockRoom Data Loader preview running at http://localhost:${PORT}`);
-  });
+  createApp()
+    .then((app) => {
+      app.listen(PORT, () => {
+        console.log(`StockRoom Data Loader preview running at http://localhost:${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error(err);
+      process.exit(1);
+    });
 }

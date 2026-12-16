@@ -28,6 +28,8 @@ export async function runDataLoad(
     `[DataLoader] Job ${payload.jobId}: read ${workbook.rows.length} data rows from ${path.basename(payload.filePath)} (sheet "${workbook.sheetName}")`,
   );
 
+  await storage.prepareCompany?.(payload.companyId);
+
   // Detect duplicate barcodes across the dataset (excluding blank and truncated scientific notation)
   const barcodeCounts = new Map<string, number>();
   for (const raw of workbook.rows) {
@@ -83,7 +85,7 @@ export async function runDataLoad(
       }
 
       const pack = normalized.pack!;
-      const itemKey = `${normalized.itemName.toUpperCase()}::${normalized.canonicalManufacturer.toUpperCase()}::${pack.packLabel.toUpperCase()}`;
+      const itemKey = `${normalized.itemName.toUpperCase()}::${normalized.canonicalManufacturer.toUpperCase()}::${pack.baseUnit.toUpperCase()}`;
       const itemRes = await storage.ensureItem(payload.companyId, {
         itemKey,
         name: normalized.itemName,
@@ -98,6 +100,8 @@ export async function runDataLoad(
       if (itemRes.created) {
         itemsUpserted++;
       }
+
+      await storage.ensureItemSupplier?.(payload.companyId, itemRes.id, supplierRes.id);
 
       const batchNumber = `LEGACY-R${String(normalized.rowNumber).padStart(4, '0')}`;
       const batchRes = await storage.ensureBatch(payload.companyId, {
@@ -159,6 +163,8 @@ export async function runDataLoad(
       reasons: normalized.reasons,
     });
   }
+
+  await storage.commitRun?.(payload.companyId);
 
   const report: ImportJobReport = {
     summary: {

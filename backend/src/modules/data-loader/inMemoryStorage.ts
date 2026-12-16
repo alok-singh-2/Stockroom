@@ -16,6 +16,12 @@ interface StoredItem {
   barcode: string | null;
   schedule: ScheduleClassification;
   baseUnit: string;
+}
+
+interface StoredVariant {
+  id: string;
+  companyId: string;
+  itemId: string;
   packLabel: string;
   unitsPerPack: number;
 }
@@ -49,6 +55,7 @@ interface StoredMovement {
 export class InMemoryImportStorage implements ImportStoragePort {
   private suppliers = new Map<string, StoredSupplier>();
   private items = new Map<string, StoredItem>();
+  private variants = new Map<string, StoredVariant>();
   private batches = new Map<string, StoredBatch>();
   private movements = new Map<string, StoredMovement>();
   private reports = new Map<string, ImportJobReport>();
@@ -77,15 +84,48 @@ export class InMemoryImportStorage implements ImportStoragePort {
       packLabel: string;
       unitsPerPack: number;
     },
-  ): Promise<{ id: string; created: boolean }> {
+  ): Promise<{ id: string; created: boolean; variantCreated?: boolean }> {
     const key = `${companyId}::${input.itemKey}`;
-    const existing = this.items.get(key);
-    if (existing) {
-      return { id: existing.id, created: false };
+    let existing = this.items.get(key);
+    let itemCreated = false;
+    if (!existing) {
+      const id = `item_${this.items.size + 1}`;
+      existing = {
+        id,
+        companyId,
+        itemKey: input.itemKey,
+        name: input.name,
+        genericName: input.genericName,
+        manufacturer: input.manufacturer,
+        barcode: input.barcode,
+        schedule: input.schedule,
+        baseUnit: input.baseUnit,
+      };
+      this.items.set(key, existing);
+      itemCreated = true;
     }
-    const id = `item_${this.items.size + 1}`;
-    this.items.set(key, { id, companyId, ...input });
-    return { id, created: true };
+
+    const variantKey = `${companyId}::${existing.id}::${input.packLabel}`;
+    const existingVariant = this.variants.get(variantKey);
+    let variantCreated = false;
+    if (existingVariant) {
+      if (existingVariant.unitsPerPack !== input.unitsPerPack) {
+        throw new Error(
+          `Pack conversion mismatch for ${input.name} (${input.packLabel}): expected ${existingVariant.unitsPerPack}, got ${input.unitsPerPack}`,
+        );
+      }
+    } else {
+      this.variants.set(variantKey, {
+        id: `var_${this.variants.size + 1}`,
+        companyId,
+        itemId: existing.id,
+        packLabel: input.packLabel,
+        unitsPerPack: input.unitsPerPack,
+      });
+      variantCreated = true;
+    }
+
+    return { id: existing.id, created: itemCreated, variantCreated };
   }
 
   async ensureBatch(

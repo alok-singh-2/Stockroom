@@ -127,6 +127,46 @@ describe('Data Loader Normalizer', () => {
       unitsPerPack: 1,
       baseUnit: 'BOTTLE',
     });
+    // Ambiguous/unknown packs return null instead of guessing
+    expect(parsePack('BOX', 'PARACETAMOL 500MG')).toBeNull();
+    expect(parsePack('2x10x5', 'PARACETAMOL 500MG')).toBeNull();
+    expect(parsePack('', 'PARACETAMOL 500MG')).toBeNull();
+  });
+
+  it('skips rows with unparseable pack conversions without guessing', () => {
+    const unknownPk = normalizeRow(makeRow({ pk: 'LOOSE BOX' }), new Set(), '2026-12-15');
+    expect(unknownPk.outcome).toBe('skipped');
+    expect(unknownPk.pack).toBeNull();
+    expect(unknownPk.reasons).toContain('UNPARSEABLE_PACK:LOOSE BOX');
+  });
+
+  it('enforces ItemVariant unitsPerPack consistency without overwriting', async () => {
+    const storage = new InMemoryImportStorage();
+    await storage.ensureItem('greenkettle', {
+      itemKey: 'PARACETAMOL::AARAVYA::TABLET',
+      name: 'Paracetamol 500mg',
+      genericName: 'Paracetamol',
+      manufacturer: 'Aaravya Pharma',
+      barcode: null,
+      schedule: 'NONE',
+      baseUnit: 'TABLET',
+      packLabel: 'Strip of 10',
+      unitsPerPack: 10,
+    });
+
+    await expect(
+      storage.ensureItem('greenkettle', {
+        itemKey: 'PARACETAMOL::AARAVYA::TABLET',
+        name: 'Paracetamol 500mg',
+        genericName: 'Paracetamol',
+        manufacturer: 'Aaravya Pharma',
+        barcode: null,
+        schedule: 'NONE',
+        baseUnit: 'TABLET',
+        packLabel: 'Strip of 10',
+        unitsPerPack: 15,
+      }),
+    ).rejects.toThrow(/Pack conversion mismatch/);
   });
 
   it('clears scientific-notation 8901230000000 barcodes and marks row corrected', () => {
