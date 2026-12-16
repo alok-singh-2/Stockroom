@@ -33,6 +33,7 @@ enum StockMovementType {
   COUNT_ADJUSTMENT
   SUPPLIER_RETURN
   REVERSAL
+  OPENING_STOCK
 }
 
 enum ReservationStatus {
@@ -59,6 +60,7 @@ model Company {
 model Site {
   id        String   @id @default(cuid())
   companyId String
+  code      String
   name      String
   siteType  SiteType @default(PHARMACY)
   address   String?
@@ -68,6 +70,7 @@ model Site {
   movements StockMovement[]
   reservations StockReservation[]
 
+  @@unique([companyId, code])
   @@index([companyId])
 }
 
@@ -116,6 +119,10 @@ model Item {
   barcode     String?
   schedule    String?
   baseUnit    String
+  manufacturer String?
+  form         String?
+  strength     String?
+  hsnCode      String?
   isActive    Boolean  @default(true)
   createdAt   DateTime @default(now())
   company     Company  @relation(fields: [companyId], references: [id])
@@ -126,6 +133,7 @@ model Item {
 
   @@unique([companyId, itemCode])
   @@index([companyId, name])
+  variants ItemVariant[]
 }
 
 model Supplier {
@@ -160,7 +168,7 @@ model Batch {
   batchNumber      String
   expiryDate       DateTime @db.Date
   receivedAt       DateTime @default(now())
-  costPerBaseUnit  Decimal  @db.Decimal(12, 4)
+  costPerBaseUnit Decimal? @db.Decimal(12, 4)
   company          Company  @relation(fields: [companyId], references: [id])
   item             Item     @relation(fields: [itemId], references: [id])
   movements        StockMovement[]
@@ -183,6 +191,7 @@ model StockMovement {
   reasonCode         String?
   reasonNote         String?
   performedBy        String?
+  idempotencyKey String?
   occurredAt         DateTime          @default(now())
   reversesMovementId String?           @unique
   createdAt          DateTime          @default(now())
@@ -196,6 +205,7 @@ model StockMovement {
 
   @@index([companyId, itemId, siteId, batchId])
   @@index([occurredAt])
+  @@unique([companyId, idempotencyKey])
 }
 
 model StockReservation {
@@ -218,4 +228,17 @@ model StockReservation {
   creator          User?             @relation(fields: [createdBy], references: [id])
 
   @@index([companyId, itemId, siteId, batchId, status])
+}
+model ItemVariant {
+  id            String   @id @default(cuid())
+  companyId     String
+  itemId        String
+  packLabel     String
+  unitsPerPack  Int
+  barcode       String?
+  isActive      Boolean  @default(true)
+  item          Item     @relation(fields: [itemId], references: [id])
+
+  @@unique([companyId, itemId, packLabel])
+  @@index([companyId, itemId])
 }
