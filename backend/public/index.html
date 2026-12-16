@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StockRoom — Module 7 Data Loader Preview</title>
+  <style>
+    :root {
+      --bg: #f4f6f8;
+      --card: #ffffff;
+      --text: #182230;
+      --muted: #5b6778;
+      --border: #dce2ea;
+      --primary: #0f766e;
+      --primary-hover: #0d5e58;
+      --loaded-bg: #dcfce7;
+      --loaded-fg: #166534;
+      --corrected-bg: #fef3c7;
+      --corrected-fg: #92400e;
+      --skipped-bg: #fee2e2;
+      --skipped-fg: #991b1b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      background: #0f172a;
+      color: #fff;
+      padding: 14px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    header h1 { margin: 0; font-size: 18px; }
+    header .sub { font-size: 13px; color: #cbd5e1; }
+    main { max-width: 1320px; margin: 20px auto; padding: 0 20px 32px; }
+    .toolbar {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 16px;
+    }
+    button, a.btn {
+      background: var(--primary);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 10px 16px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    button:hover, a.btn:hover { background: var(--primary-hover); }
+    button:disabled { opacity: 0.6; cursor: wait; }
+    button.secondary, a.btn.secondary {
+      background: #fff;
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .card .label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .card .val { font-size: 24px; font-weight: 700; margin-top: 4px; }
+    .card .hint { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .filters {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 16px;
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    input, select {
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 14px;
+    }
+    input[type="search"] { min-width: 260px; flex: 1; }
+    .table-wrap {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: auto;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+    th { background: #f8fafc; font-weight: 600; position: sticky; top: 0; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .loaded { background: var(--loaded-bg); color: var(--loaded-fg); }
+    .corrected { background: var(--corrected-bg); color: var(--corrected-fg); }
+    .skipped { background: var(--skipped-bg); color: var(--skipped-fg); }
+    .pagination {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-top: 12px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>StockRoom — Greenkettle Pharmacy Group</h1>
+      <div class="sub">Module 7: Legacy Data Loader Preview (GK_ITEM_EXPORT_19NOV.xlsx)</div>
+    </div>
+    <div class="sub" id="dbSnapshot">DB Snapshot: loading...</div>
+  </header>
+
+  <main>
+    <div class="toolbar">
+      <div>
+        <strong>Import Job Runner</strong>
+        <div class="sub" style="color:var(--muted);font-size:13px;">
+          Click once to load all 3,214 rows, then click again to verify 100% idempotency (0 new writes).
+        </div>
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+        <select id="jobSelect" title="Select job run"></select>
+        <button id="runBtn">Run Data Load</button>
+        <a id="csvBtn" class="btn secondary" href="#" style="display:none;">Download CSV (3,214 rows)</a>
+      </div>
+    </div>
+
+    <div class="grid" id="summaryGrid">
+      <div class="card"><div class="label">Total Rows</div><div class="val" id="mTotal">—</div></div>
+      <div class="card"><div class="label">Loaded</div><div class="val" id="mLoaded" style="color:var(--loaded-fg);">—</div></div>
+      <div class="card"><div class="label">Corrected</div><div class="val" id="mCorrected" style="color:var(--corrected-fg);">—</div></div>
+      <div class="card"><div class="label">Skipped</div><div class="val" id="mSkipped" style="color:var(--skipped-fg);">—</div></div>
+      <div class="card"><div class="label">New Movements</div><div class="val" id="mMovements">—</div><div class="hint" id="mSkippedMov"></div></div>
+    </div>
+
+    <div class="filters">
+      <select id="statusFilter">
+        <option value="">All statuses</option>
+        <option value="loaded">Loaded</option>
+        <option value="corrected">Corrected</option>
+        <option value="skipped">Skipped</option>
+      </select>
+      <input id="searchInput" type="search" placeholder="Search item name, supplier, or barcode..." />
+      <span id="filteredInfo" class="sub" style="color:var(--muted);font-size:13px;"></span>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Row</th>
+            <th>Status</th>
+            <th>Item Name</th>
+            <th>Supplier</th>
+            <th>Pack</th>
+            <th>Sched.</th>
+            <th>Expiry</th>
+            <th>Qty (Base)</th>
+            <th>Cost/Pack</th>
+            <th>Corrections / Skip Reasons</th>
+          </tr>
+        </thead>
+        <tbody id="rowsBody">
+          <tr><td colspan="10" style="text-align:center;color:var(--muted);padding:24px;">Click "Run Data Load" to process GK_ITEM_EXPORT_19NOV.xlsx</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="pagination">
+      <div id="pageInfo">Page 0 of 0</div>
+      <div style="display:flex;gap:8px;">
+        <button class="secondary" id="prevBtn" disabled>Previous</button>
+        <button class="secondary" id="nextBtn" disabled>Next</button>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const PAGE_SIZE = 100;
+    let currentRows = [];
+    let currentPage = 1;
+
+    const runBtn = document.getElementById('runBtn');
+    const jobSelect = document.getElementById('jobSelect');
+    const csvBtn = document.getElementById('csvBtn');
+    const statusFilter = document.getElementById('statusFilter');
+    const searchInput = document.getElementById('searchInput');
+    const rowsBody = document.getElementById('rowsBody');
+    const prevBtn = document.getElementById('prevBtn');
+    const nextBtn = document.getElementById('nextBtn');
+
+    function esc(v) {
+      return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    async function refreshSnapshot() {
+      const res = await fetch('/api/v1/imports/snapshot');
+      const s = await res.json();
+      document.getElementById('dbSnapshot').textContent =
+        `DB Snapshot — Suppliers: ${s.suppliers} | Items: ${s.items} | Batches: ${s.batches} | Movements: ${s.movements} | Total Units: ${s.totalStockUnits.toLocaleString()}`;
+    }
+
+    async function refreshJobs(selectId) {
+      const res = await fetch('/api/v1/imports');
+      const { jobs } = await res.json();
+      jobSelect.innerHTML = jobs.map(j =>
+        `<option value="${esc(j.jobId)}">${esc(j.jobId)} (new movements: ${j.movementsPosted})</option>`
+      ).join('');
+      if (selectId) jobSelect.value = selectId;
+      if (jobSelect.value) await loadReport(jobSelect.value);
+    }
+
+    async function loadReport(jobId) {
+      const params = new URLSearchParams();
+      if (statusFilter.value) params.set('status', statusFilter.value);
+      if (searchInput.value.trim()) params.set('q', searchInput.value.trim());
+
+      const res = await fetch(`/api/v1/imports/${encodeURIComponent(jobId)}/report?${params}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      const s = data.summary;
+
+      document.getElementById('mTotal').textContent = s.totalRows.toLocaleString();
+      document.getElementById('mLoaded').textContent = s.loadedCount.toLocaleString();
+      document.getElementById('mCorrected').textContent = s.correctedCount.toLocaleString();
+      document.getElementById('mSkipped').textContent = s.skippedCount.toLocaleString();
+      document.getElementById('mMovements').textContent = s.movementsPosted.toLocaleString();
+      document.getElementById('mSkippedMov').textContent = `${s.movementsSkippedIdempotent.toLocaleString()} idempotent skips`;
+      document.getElementById('filteredInfo').textContent = `Showing ${data.totalFiltered.toLocaleString()} rows`;
+
+      csvBtn.href = `/api/v1/imports/${encodeURIComponent(jobId)}/report.csv`;
+      csvBtn.style.display = 'inline-flex';
+
+      currentRows = data.rows;
+      currentPage = 1;
+      renderPage();
+    }
+
+    function renderPage() {
+      const totalPages = Math.max(1, Math.ceil(currentRows.length / PAGE_SIZE));
+      const start = (currentPage - 1) * PAGE_SIZE;
+      const slice = currentRows.slice(start, start + PAGE_SIZE);
+
+      if (slice.length === 0) {
+        rowsBody.innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--muted);padding:24px;">No matching rows</td></tr>';
+      } else {
+        rowsBody.innerHTML = slice.map(r => {
+          const notes = [...r.reasons, ...r.corrections].join(' | ');
+          return `<tr>
+            <td class="mono">${r.rowNumber}</td>
+            <td><span class="badge ${esc(r.outcome)}">${esc(r.outcome)}</span></td>
+            <td><strong>${esc(r.itemName)}</strong><div class="mono" style="color:var(--muted)">${esc(r.barcode || 'no barcode')}</div></td>
+            <td>${esc(r.canonicalSupplier)}</td>
+            <td>${esc(r.packLabel || '—')}</td>
+            <td class="mono">${esc(r.schedule)}</td>
+            <td class="mono">${esc(r.expiryDate || '—')}</td>
+            <td class="mono">${r.totalOpeningBaseUnits}</td>
+            <td class="mono">${r.costPerPack ?? '—'}</td>
+            <td class="mono">${esc(notes || 'Clean')}</td>
+          </tr>`;
+        }).join('');
+      }
+
+      document.getElementById('pageInfo').textContent = `Page ${currentPage} of ${totalPages} (${currentRows.length.toLocaleString()} rows)`;
+      prevBtn.disabled = currentPage <= 1;
+      nextBtn.disabled = currentPage >= totalPages;
+    }
+
+    runBtn.addEventListener('click', async () => {
+      runBtn.disabled = true;
+      runBtn.textContent = 'Running...';
+      try {
+        const res = await fetch('/api/v1/imports', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ referenceDate: '2026-12-15' }),
+        });
+        const data = await res.json();
+        await refreshSnapshot();
+        await refreshJobs(data.jobId);
+      } finally {
+        runBtn.disabled = false;
+        runBtn.textContent = 'Run Data Load';
+      }
+    });
+
+    jobSelect.addEventListener('change', () => loadReport(jobSelect.value));
+    statusFilter.addEventListener('change', () => jobSelect.value && loadReport(jobSelect.value));
+    searchInput.addEventListener('input', () => jobSelect.value && loadReport(jobSelect.value));
+    prevBtn.addEventListener('click', () => { if (currentPage > 1) { currentPage--; renderPage(); } });
+    nextBtn.addEventListener('click', () => {
+      const totalPages = Math.ceil(currentRows.length / PAGE_SIZE);
+      if (currentPage < totalPages) { currentPage++; renderPage(); }
+    });
+
+    refreshSnapshot();
+    refreshJobs();
+  </script>
+</body>
+</html>
