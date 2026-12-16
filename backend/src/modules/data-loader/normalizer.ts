@@ -1,4 +1,5 @@
 import {
+  DuplicateBarcodePolicy,
   NormalizedRowResult,
   ParsedPack,
   RawImportRow,
@@ -7,6 +8,36 @@ import {
   ScheduleClassification,
   SiteCode,
 } from './types';
+
+/**
+ * Validates that a date string is strictly ISO `YYYY-MM-DD` and represents a real calendar date.
+ */
+export function isValidIsoDate(value: string): boolean {
+  const match = value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) {
+    return false;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
+
+/**
+ * Parses and strictly validates an ISO `YYYY-MM-DD` date string, throwing on invalid input.
+ */
+export function parseStrictIsoDate(value: string, fieldName = 'referenceDate'): string {
+  const trimmed = value.trim();
+  if (!isValidIsoDate(trimmed)) {
+    throw new Error(`Invalid ${fieldName} "${value}": expected a valid ISO date YYYY-MM-DD`);
+  }
+  return trimmed;
+}
 
 const SUPPLIER_ALIAS_MAP: Record<string, string> = {
   'BALAJI SURG': 'Balaji Surgicals',
@@ -314,7 +345,9 @@ export function normalizeRow(
   row: RawImportRow,
   duplicateBarcodes: ReadonlySet<string>,
   referenceDateIso: string,
+  duplicateBarcodePolicy: DuplicateBarcodePolicy = 'clear',
 ): NormalizedRowResult {
+  const validReferenceDate = parseStrictIsoDate(referenceDateIso);
   const corrections: string[] = [];
   const reasons: string[] = [];
 
@@ -349,8 +382,15 @@ export function normalizeRow(
     corrections.push(barcodeWarning);
     barcode = null;
   } else if (duplicateBarcodes.has(barcode)) {
-    barcodeWarning = `DUPLICATE_BARCODE:${barcode}`;
-    corrections.push(barcodeWarning);
+    if (duplicateBarcodePolicy === 'reject') {
+      barcodeWarning = `DUPLICATE_BARCODE_REJECTED:${barcode}`;
+      reasons.push(barcodeWarning);
+      barcode = null;
+    } else {
+      barcodeWarning = `DUPLICATE_BARCODE_CLEARED:${barcode}`;
+      corrections.push(barcodeWarning);
+      barcode = null;
+    }
   }
 
   // Pack parsing
@@ -375,7 +415,7 @@ export function normalizeRow(
     if (expResult.corrected) {
       corrections.push(`EXPIRY_EXPANDED:${row.exp}->${expResult.isoDate}`);
     }
-    if (expResult.isoDate < referenceDateIso) {
+    if (expResult.isoDate < validReferenceDate) {
       reasons.push(`PAST_EXPIRY:${expResult.isoDate}`);
     }
   }

@@ -14,6 +14,10 @@ export type RowOutcome = 'loaded' | 'corrected' | 'skipped';
 
 export type ScheduleClassification = 'NONE' | 'SCHEDULE_H';
 
+export type DuplicateBarcodePolicy = 'clear' | 'reject';
+
+export type ImportJobLifecycleStatus = 'queued' | 'processing' | 'completed' | 'failed';
+
 export interface RawImportRow {
   rowNumber: number; // 1-based Excel data row index (1..3214)
   excelRowNumber: number; // Excel worksheet row number (2..3215)
@@ -97,6 +101,10 @@ export interface ImportReportSummary {
   fileName: string;
   fileFingerprint: string;
   referenceDate: string;
+  performedBy?: string;
+  duplicateBarcodePolicy?: DuplicateBarcodePolicy;
+  status?: ImportJobLifecycleStatus;
+  errorMessage?: string | null;
   totalRows: number;
   loadedCount: number;
   correctedCount: number;
@@ -113,61 +121,82 @@ export interface ImportJobReport {
   rows: RowReportEntry[];
 }
 
+export interface ImportJobStatusRecord {
+  jobId: string;
+  companyId: string;
+  status: ImportJobLifecycleStatus;
+  fileName: string;
+  referenceDate: string;
+  errorMessage: string | null;
+  summary: ImportReportSummary | null;
+}
+
 export interface DataLoadJobPayload {
   jobId: string;
   companyId: string;
   filePath: string;
   performedBy: string;
   referenceDate?: string; // ISO YYYY-MM-DD
+  duplicateBarcodePolicy?: DuplicateBarcodePolicy;
   reportDir?: string;
 }
 
+export interface ImportRunSession {
+  ensureSupplier(name: string): Promise<{ id: string; created: boolean }>;
+  ensureItem(input: {
+    itemKey: string;
+    name: string;
+    genericName: string | null;
+    manufacturer: string;
+    barcode: string | null;
+    schedule: ScheduleClassification;
+    baseUnit: string;
+    packLabel: string;
+    unitsPerPack: number;
+  }): Promise<{ id: string; created: boolean; variantCreated?: boolean }>;
+  ensureItemSupplier?(itemId: string, supplierId: string): Promise<void>;
+  findBarcodeConflict?(barcode: string, itemKey: string): boolean;
+  ensureBatch(input: {
+    itemId: string;
+    batchNumber: string;
+    expiryDate: string;
+    costPerBaseUnit: number | null;
+    sourceFingerprint: string;
+  }): Promise<{ id: string; created: boolean }>;
+  postOpeningStockIfAbsent(input: {
+    idempotencyKey: string;
+    itemId: string;
+    siteCode: SiteCode;
+    batchId: string;
+    quantityDelta: number;
+    performedBy: string;
+    sourceRowNumber: number;
+  }): Promise<{ posted: boolean }>;
+  commitAndSaveReport(report: ImportJobReport): Promise<void>;
+  dispose?(): Promise<void> | void;
+}
+
 export interface ImportStoragePort {
-  prepareCompany?(companyId: string): Promise<void>;
-  ensureSupplier(companyId: string, name: string): Promise<{ id: string; created: boolean }>;
-  ensureItem(
-    companyId: string,
-    input: {
-      itemKey: string;
-      name: string;
-      genericName: string | null;
-      manufacturer: string;
-      barcode: string | null;
-      schedule: ScheduleClassification;
-      baseUnit: string;
-      packLabel: string;
-      unitsPerPack: number;
-    },
-  ): Promise<{ id: string; created: boolean; variantCreated?: boolean }>;
-  ensureItemSupplier?(
-    companyId: string,
-    itemId: string,
-    supplierId: string,
-  ): Promise<void>;
-  ensureBatch(
-    companyId: string,
-    input: {
-      itemId: string;
-      batchNumber: string;
-      expiryDate: string;
-      costPerBaseUnit: number | null;
-      sourceFingerprint: string;
-    },
-  ): Promise<{ id: string; created: boolean }>;
-  postOpeningStockIfAbsent(
-    companyId: string,
-    input: {
-      idempotencyKey: string;
-      itemId: string;
-      siteCode: SiteCode;
-      batchId: string;
-      quantityDelta: number;
-      performedBy: string;
-      sourceRowNumber: number;
-    },
-  ): Promise<{ posted: boolean }>;
-  commitRun?(companyId: string): Promise<void>;
+  beginRun(companyId: string): Promise<ImportRunSession>;
+  markJobQueued?(input: {
+    jobId: string;
+    companyId: string;
+    fileName: string;
+    referenceDate: string;
+    performedBy: string;
+  }): Promise<void>;
+  markJobProcessing?(companyId: string, jobId: string): Promise<void>;
+  markJobFailed?(input: {
+    jobId: string;
+    companyId: string;
+    fileName: string;
+    fileFingerprint?: string;
+    referenceDate: string;
+    performedBy: string;
+    errorMessage: string;
+  }): Promise<void>;
   saveJobReport(report: ImportJobReport): Promise<void>;
+  getJobStatus?(companyId: string, jobId: string): Promise<ImportJobStatusRecord | null>;
   getJobReport(companyId: string, jobId: string): Promise<ImportJobReport | null>;
   listJobReports(companyId: string): Promise<ImportReportSummary[]>;
 }

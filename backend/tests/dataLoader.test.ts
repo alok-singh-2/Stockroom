@@ -1,8 +1,9 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import express from 'express';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { signAuthToken } from '../src/lib/auth';
+import { runDataLoad } from '../src/modules/data-loader/idempotentLoader';
 import { processDataLoadJob } from '../src/modules/data-loader/importWorker';
 import { InMemoryImportStorage } from '../src/modules/data-loader/inMemoryStorage';
 import {
@@ -12,9 +13,27 @@ import {
   normalizeSchedule,
   parseExpiryDate,
   parsePack,
+  parseStrictIsoDate,
 } from '../src/modules/data-loader/normalizer';
-import { createDataLoaderRouter } from '../src/modules/data-loader/router';
-import { RawImportRow } from '../src/modules/data-loader/types';
+import { PrismaImportStorage } from '../src/modules/data-loader/prismaStorage';
+import { DataLoadJobPayload, RawImportRow, SITE_CODES } from '../src/modules/data-loader/types';
+import { createApp } from '../src/server';
+import { generate3214RowFixtureWorkbook, writeTestWorkbook } from './fixtures/sampleWorkbook';
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix = 'stockroom-test-'): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
 
 function makeRow(overrides: Partial<RawImportRow> = {}): RawImportRow {
   return {
@@ -84,7 +103,7 @@ describe('Data Loader Normalizer', () => {
 
   it('expands MM/YY and Mon-YYYY expiry dates to last calendar day of month', () => {
     expect(parseExpiryDate('02/28')).toEqual({
-      isoDate: '2028-02-29', // 2028 is a leap year
+      isoDate: '2028-02-29',
       corrected: true,
     });
     expect(parseExpiryDate('06/27')).toEqual({
@@ -99,6 +118,15 @@ describe('Data Loader Normalizer', () => {
       isoDate: '2028-08-31',
       corrected: false,
     });
+  });
+
+  it('strictly validates referenceDate as real ISO YYYY-MM-DD calendar date', () => {
+    expect(parseStrictIsoDate('2026-12-15')).toBe('2026-12-15');
+    expect(parseStrictIsoDate('2028-02-29')).toBe('2028-02-29');
+    expect(() => parseStrictIsoDate('2026-02-29')).toThrow(/YYYY-MM-DD/);
+    expect(() => parseStrictIsoDate('2026-04-31')).toThrow(/YYYY-MM-DD/);
+    expect(() => parseStrictIsoDate('15-12-2026')).toThrow(/YYYY-MM-DD/);
+    expect(() => parseStrictIsoDate('not-a-date')).toThrow(/YYYY-MM-DD/);
   });
 
   it('never classifies items as Schedule H1 before Dr. Deshpande confirmation', () => {
@@ -127,7 +155,6 @@ describe('Data Loader Normalizer', () => {
       unitsPerPack: 1,
       baseUnit: 'BOTTLE',
     });
-    // Ambiguous/unknown packs return null instead of guessing
     expect(parsePack('BOX', 'PARACETAMOL 500MG')).toBeNull();
     expect(parsePack('2x10x5', 'PARACETAMOL 500MG')).toBeNull();
     expect(parsePack('', 'PARACETAMOL 500MG')).toBeNull();
@@ -142,20 +169,9 @@ describe('Data Loader Normalizer', () => {
 
   it('enforces ItemVariant unitsPerPack consistency without overwriting', async () => {
     const storage = new InMemoryImportStorage();
-    await storage.ensureItem('greenkettle', {
-      itemKey: 'PARACETAMOL::AARAVYA::TABLET',
-      name: 'Paracetamol 500mg',
-      genericName: 'Paracetamol',
-      manufacturer: 'Aaravya Pharma',
-      barcode: null,
-      schedule: 'NONE',
-      baseUnit: 'TABLET',
-      packLabel: 'Strip of 10',
-      unitsPerPack: 10,
-    });
-
-    await expect(
-      storage.ensureItem('greenkettle', {
+    const session = await storage.beginRun('greenkettle');
+    try {
+      await session.ensureItem({
         itemKey: 'PARACETAMOL::AARAVYA::TABLET',
         name: 'Paracetamol 500mg',
         genericName: 'Paracetamol',
@@ -164,9 +180,25 @@ describe('Data Loader Normalizer', () => {
         schedule: 'NONE',
         baseUnit: 'TABLET',
         packLabel: 'Strip of 10',
-        unitsPerPack: 15,
-      }),
-    ).rejects.toThrow(/Pack conversion mismatch/);
+        unitsPerPack: 10,
+      });
+
+      await expect(
+        session.ensureItem({
+          itemKey: 'PARACETAMOL::AARAVYA::TABLET',
+          name: 'Paracetamol 500mg',
+          genericName: 'Paracetamol',
+          manufacturer: 'Aaravya Pharma',
+          barcode: null,
+          schedule: 'NONE',
+          baseUnit: 'TABLET',
+          packLabel: 'Strip of 10',
+          unitsPerPack: 15,
+        }),
+      ).rejects.toThrow(/Pack conversion mismatch/);
+    } finally {
+      await session.dispose?.();
+    }
   });
 
   it('clears scientific-notation 8901230000000 barcodes and marks row corrected', () => {
@@ -178,6 +210,75 @@ describe('Data Loader Normalizer', () => {
     expect(res.outcome).toBe('corrected');
     expect(res.barcode).toBeNull();
     expect(res.corrections.some((c) => c.startsWith('CORRUPTED_SCIENTIFIC_BARCODE'))).toBe(true);
+  });
+
+  it('enforces explicit duplicate-barcode clear and reject policies', async () => {
+    const dir = await makeTempDir();
+    const dupFile = await writeTestWorkbook(path.join(dir, 'dup-barcodes.xlsx'), [
+      { itemNm: 'DRUG ALPHA 10MG TAB', barcd: '8901111111111', qtyWh: 10 },
+      { itemNm: 'DRUG BETA 20MG TAB', barcd: '8901111111111', qtyWh: 20 },
+      { itemNm: 'DRUG GAMMA 30MG TAB', barcd: '8902222222222', qtyWh: 5 },
+    ]);
+
+    // Policy 1: 'clear' (default) clears duplicate barcodes and loads stock as corrected
+    const clearStorage = new InMemoryImportStorage();
+    const clearRes = await runDataLoad(
+      {
+        jobId: 'dup-clear',
+        companyId: 'greenkettle',
+        filePath: dupFile,
+        performedBy: 'pratik.singh',
+        referenceDate: '2026-12-15',
+        duplicateBarcodePolicy: 'clear',
+      },
+      clearStorage,
+    );
+    expect(clearRes.report.summary.correctedCount).toBe(2);
+    expect(clearRes.report.summary.loadedCount).toBe(1);
+    expect(clearRes.report.summary.skippedCount).toBe(0);
+    expect(clearRes.report.rows[0].barcode).toBeNull();
+    expect(clearRes.report.rows[0].corrections).toContain('DUPLICATE_BARCODE_CLEARED:8901111111111');
+    expect(clearRes.report.rows[1].barcode).toBeNull();
+    expect(clearRes.report.rows[2].barcode).toBe('8902222222222');
+    expect(clearStorage.getSnapshotCounts('greenkettle').totalStockUnits).toBe(35);
+
+    // Policy 2: 'reject' skips rows with duplicate barcodes and posts zero stock for them
+    const rejectStorage = new InMemoryImportStorage();
+    const rejectRes = await runDataLoad(
+      {
+        jobId: 'dup-reject',
+        companyId: 'greenkettle',
+        filePath: dupFile,
+        performedBy: 'pratik.singh',
+        referenceDate: '2026-12-15',
+        duplicateBarcodePolicy: 'reject',
+      },
+      rejectStorage,
+    );
+    expect(rejectRes.report.summary.skippedCount).toBe(2);
+    expect(rejectRes.report.summary.loadedCount).toBe(1);
+    expect(rejectRes.report.rows[0].reasons).toContain('DUPLICATE_BARCODE_REJECTED:8901111111111');
+    expect(rejectRes.report.rows[1].reasons).toContain('DUPLICATE_BARCODE_REJECTED:8901111111111');
+    expect(rejectStorage.getSnapshotCounts('greenkettle').totalStockUnits).toBe(5);
+
+    // Cross-file duplicate barcode check against already persisted item
+    const secondFile = await writeTestWorkbook(path.join(dir, 'dup-cross-file.xlsx'), [
+      { itemNm: 'DRUG DELTA 50MG TAB', barcd: '8902222222222', qtyWh: 12 },
+    ]);
+    const crossReject = await runDataLoad(
+      {
+        jobId: 'dup-cross-reject',
+        companyId: 'greenkettle',
+        filePath: secondFile,
+        performedBy: 'pratik.singh',
+        referenceDate: '2026-12-15',
+        duplicateBarcodePolicy: 'reject',
+      },
+      rejectStorage,
+    );
+    expect(crossReject.report.summary.skippedCount).toBe(1);
+    expect(crossReject.report.rows[0].reasons).toContain('DUPLICATE_BARCODE_REJECTED:8902222222222');
+    expect(rejectStorage.getSnapshotCounts('greenkettle').totalStockUnits).toBe(5);
   });
 
   it('skips rows with negative stock, decimal stock, or past expiry with explicit reasons', () => {
@@ -216,19 +317,12 @@ describe('Data Loader Normalizer', () => {
   });
 });
 
-describe('BullMQ Data Loader End-to-End Idempotency on GK_ITEM_EXPORT_19NOV.xlsx', () => {
-  const clientFilePath = path.resolve(__dirname, '../../data/GK_ITEM_EXPORT_19NOV.xlsx');
+describe('Data Loader Batch Identity, Atomicity, Concurrency & 3,214-Row End-to-End', () => {
+  it('loads all 3,214 rows from a deterministic workbook fixture and is 100% idempotent when run twice', async () => {
+    const fixtureDir = await makeTempDir('stockroom-fixture-');
+    const reportDir = await makeTempDir('stockroom-reports-');
+    const fixturePath = await generate3214RowFixtureWorkbook(fixtureDir);
 
-  it('loads all 3,214 rows, generates a 3,214-row report, and is 100% idempotent when run twice', async () => {
-    const exists = await fs
-      .access(clientFilePath)
-      .then(() => true)
-      .catch(() => false);
-    if (!exists) {
-      return;
-    }
-
-    const tempReportDir = await fs.mkdtemp(path.join(os.tmpdir(), 'stockroom-loader-'));
     const storage = new InMemoryImportStorage();
     const logs: string[] = [];
     const logger = { log: (msg: string) => logs.push(msg) };
@@ -239,10 +333,10 @@ describe('BullMQ Data Loader End-to-End Idempotency on GK_ITEM_EXPORT_19NOV.xlsx
         data: {
           jobId: 'job-1',
           companyId: 'greenkettle',
-          filePath: clientFilePath,
+          filePath: fixturePath,
           performedBy: 'pratik.singh',
           referenceDate: '2026-12-15',
-          reportDir: tempReportDir,
+          reportDir,
         },
       },
       storage,
@@ -264,17 +358,16 @@ describe('BullMQ Data Loader End-to-End Idempotency on GK_ITEM_EXPORT_19NOV.xlsx
     expect(snapshotAfterRun1.movements).toBe(run1.report.summary.movementsPosted);
     expect(snapshotAfterRun1.movements).toBeGreaterThan(0);
 
-    // Run a second time on the exact same file & company
     const run2 = await processDataLoadJob(
       {
         id: 'job-2',
         data: {
           jobId: 'job-2',
           companyId: 'greenkettle',
-          filePath: clientFilePath,
+          filePath: fixturePath,
           performedBy: 'pratik.singh',
           referenceDate: '2026-12-15',
-          reportDir: tempReportDir,
+          reportDir,
         },
       },
       storage,
@@ -298,18 +391,294 @@ describe('BullMQ Data Loader End-to-End Idempotency on GK_ITEM_EXPORT_19NOV.xlsx
 
     const csvContent = await fs.readFile(run2.csvPath!, 'utf8');
     const csvLines = csvContent.trimEnd().split('\n');
-    expect(csvLines).toHaveLength(3215); // 1 header + 3214 data rows
-
-    await fs.rm(tempReportDir, { recursive: true, force: true });
+    expect(csvLines).toHaveLength(3215);
   });
 
-  it('enforces company isolation by returning 404 for another company report', async () => {
+  it('creates distinct file-scoped batches when loading two corrected files in sequence', async () => {
+    const dir = await makeTempDir();
+    const file1 = await writeTestWorkbook(path.join(dir, 'export-v1.xlsx'), [
+      {
+        itemNm: 'METFORMIN 500MG TAB 10S',
+        barcd: '8901000000001',
+        exp: '31-01-2028',
+        cost: 50,
+        qtyWh: 10,
+      },
+    ]);
+    const file2 = await writeTestWorkbook(path.join(dir, 'export-v2-corrected.xlsx'), [
+      {
+        itemNm: 'METFORMIN 500MG TAB 10S',
+        barcd: '8901000000001',
+        exp: '30-06-2029',
+        cost: 65,
+        qtyWh: 7,
+      },
+    ]);
+
+    const storage = new InMemoryImportStorage();
+
+    const res1 = await runDataLoad(
+      {
+        jobId: 'seq-1',
+        companyId: 'greenkettle',
+        filePath: file1,
+        performedBy: 'pratik.singh',
+        referenceDate: '2026-12-15',
+      },
+      storage,
+    );
+    expect(res1.report.summary.itemsUpserted).toBe(1);
+    expect(res1.report.summary.batchesUpserted).toBe(1);
+    expect(res1.report.summary.movementsPosted).toBe(1);
+
+    // Second file has the exact same item at row 1, but different file fingerprint / expiry / cost
+    const res2 = await runDataLoad(
+      {
+        jobId: 'seq-2',
+        companyId: 'greenkettle',
+        filePath: file2,
+        performedBy: 'pratik.singh',
+        referenceDate: '2026-12-15',
+      },
+      storage,
+    );
+    expect(res2.report.summary.itemsUpserted).toBe(0);
+    expect(res2.report.summary.batchesUpserted).toBe(1);
+    expect(res2.report.summary.movementsPosted).toBe(1);
+
+    const snapshot = storage.getSnapshotCounts('greenkettle');
+    expect(snapshot.items).toBe(1);
+    expect(snapshot.batches).toBe(2);
+    expect(snapshot.movements).toBe(2);
+    expect(snapshot.totalStockUnits).toBe(17);
+
+    // Re-running file 2 remains 100% idempotent
+    const res2Replay = await runDataLoad(
+      {
+        jobId: 'seq-2-replay',
+        companyId: 'greenkettle',
+        filePath: file2,
+        performedBy: 'pratik.singh',
+        referenceDate: '2026-12-15',
+      },
+      storage,
+    );
+    expect(res2Replay.report.summary.batchesUpserted).toBe(0);
+    expect(res2Replay.report.summary.movementsPosted).toBe(0);
+    expect(res2Replay.report.summary.movementsSkippedIdempotent).toBe(1);
+    expect(storage.getSnapshotCounts('greenkettle').totalStockUnits).toBe(17);
+  });
+
+  it('commits nothing and records failed job status when report persistence fails', async () => {
+    const dir = await makeTempDir();
+    const filePath = await writeTestWorkbook(path.join(dir, 'atomic-fail.xlsx'), [
+      { itemNm: 'AMOXICILLIN 500MG CAP 10S', barcd: '8903333333331', qtyWh: 25 },
+    ]);
+
+    const storage = new InMemoryImportStorage();
+    vi.spyOn(storage, 'saveJobReport').mockRejectedValueOnce(new Error('DB report write failed'));
+
+    await expect(
+      runDataLoad(
+        {
+          jobId: 'atomic-fail-job',
+          companyId: 'greenkettle',
+          filePath,
+          performedBy: 'pratik.singh',
+          referenceDate: '2026-12-15',
+        },
+        storage,
+      ),
+    ).rejects.toThrow('DB report write failed');
+
+    expect(storage.getSnapshotCounts('greenkettle')).toEqual({
+      suppliers: 0,
+      items: 0,
+      batches: 0,
+      movements: 0,
+      totalStockUnits: 0,
+    });
+    expect(await storage.getJobReport('greenkettle', 'atomic-fail-job')).toBeNull();
+    expect(await storage.getJobStatus('greenkettle', 'atomic-fail-job')).toMatchObject({
+      jobId: 'atomic-fail-job',
+      status: 'failed',
+      errorMessage: 'DB report write failed',
+    });
+  });
+
+  it('persists Prisma entities and job report in one single transaction and marks failure on rollback', async () => {
+    const dir = await makeTempDir();
+    const filePath = await writeTestWorkbook(path.join(dir, 'prisma-atomic.xlsx'), [
+      { itemNm: 'AZITHROMYCIN 500MG TAB 5S', barcd: '8904444444441', qtyWh: 12 },
+    ]);
+
+    const txCalls: string[] = [];
+    let shouldFailStaging = false;
+    const upsertCalls: Array<{ status: string; errorMessage?: string | null }> = [];
+
+    const mockTx = {
+      $executeRaw: vi.fn(async () => {
+        txCalls.push('advisory_lock');
+        return 1;
+      }),
+      supplier: { createMany: vi.fn(async () => txCalls.push('supplier')) },
+      item: { createMany: vi.fn(async () => txCalls.push('item')) },
+      itemVariant: { createMany: vi.fn(async () => txCalls.push('itemVariant')) },
+      itemSupplier: { createMany: vi.fn(async () => txCalls.push('itemSupplier')) },
+      batch: { createMany: vi.fn(async () => txCalls.push('batch')) },
+      stockMovement: { createMany: vi.fn(async () => txCalls.push('stockMovement')) },
+      importJob: { upsert: vi.fn(async () => txCalls.push('importJob')) },
+      importStagingRow: {
+        deleteMany: vi.fn(async () => txCalls.push('deleteStaging')),
+        createMany: vi.fn(async () => {
+          if (shouldFailStaging) {
+            throw new Error('staging insert constraint failed');
+          }
+          txCalls.push('createStaging');
+        }),
+      },
+    };
+
+    const mockPrisma = {
+      site: {
+        findMany: vi.fn(async () =>
+          SITE_CODES.map((code, idx) => ({ id: `site-${idx}`, code })),
+        ),
+      },
+      user: { findMany: vi.fn(async () => [{ id: 'pratik.singh' }]) },
+      supplier: { findMany: vi.fn(async () => []) },
+      item: { findMany: vi.fn(async () => []) },
+      itemVariant: { findMany: vi.fn(async () => []) },
+      itemSupplier: { findMany: vi.fn(async () => []) },
+      batch: { findMany: vi.fn(async () => []) },
+      stockMovement: { findMany: vi.fn(async () => []) },
+      importJob: {
+        updateMany: vi.fn(async () => ({ count: 1 })),
+        upsert: vi.fn(async (args: { create: { status: string; errorMessage?: string | null } }) => {
+          upsertCalls.push({
+            status: args.create.status,
+            errorMessage: args.create.errorMessage,
+          });
+        }),
+      },
+      $transaction: vi.fn(async (fn: (tx: typeof mockTx) => Promise<void>) => fn(mockTx)),
+    };
+
+    const storage = new PrismaImportStorage(mockPrisma as never);
+
+    // Successful run: exactly 1 transaction containing both entities and report tables
+    await runDataLoad(
+      {
+        jobId: 'pg-atomic-ok',
+        companyId: 'greenkettle',
+        filePath,
+        performedBy: 'pratik.singh',
+        referenceDate: '2026-12-15',
+      },
+      storage,
+    );
+
+    expect(mockPrisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(txCalls).toEqual([
+      'advisory_lock',
+      'supplier',
+      'item',
+      'itemVariant',
+      'itemSupplier',
+      'batch',
+      'stockMovement',
+      'importJob',
+      'deleteStaging',
+      'createStaging',
+    ]);
+
+    // Failed report insert: transaction fails and markJobFailed records FAILED status
+    shouldFailStaging = true;
+    await expect(
+      runDataLoad(
+        {
+          jobId: 'pg-atomic-fail',
+          companyId: 'greenkettle',
+          filePath,
+          performedBy: 'pratik.singh',
+          referenceDate: '2026-12-15',
+        },
+        storage,
+      ),
+    ).rejects.toThrow('staging insert constraint failed');
+
+    expect(mockPrisma.$transaction).toHaveBeenCalledTimes(2);
+    expect(upsertCalls).toEqual([
+      { status: 'FAILED', errorMessage: 'staging insert constraint failed' },
+    ]);
+  });
+
+  it('serializes concurrent HTTP/direct imports for the same company without clobbering state', async () => {
+    const dir = await makeTempDir();
+    const fileA = await writeTestWorkbook(path.join(dir, 'concurrent-a.xlsx'), [
+      { itemNm: 'CONCURRENT ITEM A TAB', barcd: '8905555555551', qtyWh: 11 },
+      { itemNm: 'CONCURRENT ITEM SHARED TAB', barcd: '8905555555552', qtyWh: 4 },
+    ]);
+    const fileB = await writeTestWorkbook(path.join(dir, 'concurrent-b.xlsx'), [
+      { itemNm: 'CONCURRENT ITEM B TAB', barcd: '8905555555553', qtyWh: 19 },
+      { itemNm: 'CONCURRENT ITEM SHARED TAB', barcd: '8905555555552', qtyWh: 6 },
+    ]);
+
+    const storage = new InMemoryImportStorage();
+
+    const [resA, resB] = await Promise.all([
+      runDataLoad(
+        {
+          jobId: 'conc-a',
+          companyId: 'greenkettle',
+          filePath: fileA,
+          performedBy: 'pratik.singh',
+          referenceDate: '2026-12-15',
+        },
+        storage,
+      ),
+      runDataLoad(
+        {
+          jobId: 'conc-b',
+          companyId: 'greenkettle',
+          filePath: fileB,
+          performedBy: 'pratik.singh',
+          referenceDate: '2026-12-15',
+        },
+        storage,
+      ),
+    ]);
+
+    expect(resA.report.summary.movementsPosted).toBe(2);
+    expect(resB.report.summary.movementsPosted).toBe(2);
+    expect(storage.getSnapshotCounts('greenkettle')).toEqual({
+      suppliers: 1,
+      items: 3,
+      batches: 4,
+      movements: 4,
+      totalStockUnits: 40,
+    });
+    expect(await storage.getJobReport('greenkettle', 'conc-a')).not.toBeNull();
+    expect(await storage.getJobReport('greenkettle', 'conc-b')).not.toBeNull();
+  });
+});
+
+describe('HTTP API Auth, BullMQ Wiring & Validation', () => {
+  const authSecret = 'test-auth-secret';
+
+  it('requires authentication, enforces roles, wires BullMQ queue, validates inputs, and isolates companies', async () => {
+    const dir = await makeTempDir();
+    const reportDir = await makeTempDir('stockroom-http-reports-');
+    const filePath = await writeTestWorkbook(path.join(dir, 'http-import.xlsx'), [
+      { itemNm: 'LOSARTAN 50MG TAB 10S', barcd: '8906666666661', qtyWh: 9 },
+    ]);
+
     const storage = new InMemoryImportStorage();
     await storage.saveJobReport({
       summary: {
         jobId: 'gk-job-99',
         companyId: 'greenkettle',
-        fileName: 'GK_ITEM_EXPORT_19NOV.xlsx',
+        fileName: 'http-import.xlsx',
         fileFingerprint: 'abc',
         referenceDate: '2026-12-15',
         totalRows: 0,
@@ -325,36 +694,217 @@ describe('BullMQ Data Loader End-to-End Idempotency on GK_ITEM_EXPORT_19NOV.xlsx
       rows: [],
     });
 
-    const app = express();
-    app.use(express.json());
-    app.use((req, _res, next) => {
-      (req as express.Request & { auth?: { userId: string; companyId: string; role: string } }).auth = {
-        userId: 'other-user',
-        companyId: 'other-company',
-        role: 'ADMIN',
-      };
-      next();
-    });
-    app.use(
-      '/api/v1/imports',
-      createDataLoaderRouter({
-        storage,
-        defaultFilePath: clientFilePath,
-        reportDir: os.tmpdir(),
+    const enqueued: Array<{ name: string; data: DataLoadJobPayload }> = [];
+    const mockQueue = {
+      add: vi.fn(async (name: string, data: DataLoadJobPayload) => {
+        enqueued.push({ name, data });
+        return { id: data.jobId };
       }),
-    );
+    };
+
+    const app = await createApp({
+      storage,
+      queue: mockQueue as never,
+      authSecret,
+      defaultFilePath: filePath,
+      reportDir,
+      enableDevPreviewAuth: false,
+    });
 
     const server = app.listen(0);
     const addr = server.address();
     const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const managerToken = signAuthToken(
+      { userId: 'pratik.singh', companyId: 'greenkettle', role: 'WAREHOUSE_MANAGER' },
+      authSecret,
+    );
+    const pharmacistToken = signAuthToken(
+      { userId: 'pharm.user', companyId: 'greenkettle', role: 'PHARMACIST' },
+      authSecret,
+    );
+    const otherCompanyToken = signAuthToken(
+      { userId: 'other-user', companyId: 'other-company', role: 'ADMIN' },
+      authSecret,
+    );
 
     try {
-      const resp = await fetch(`http://127.0.0.1:${port}/api/v1/imports/gk-job-99/report`);
-      expect(resp.status).toBe(404);
-      const body = await resp.json();
-      expect(body.error).toBe('Not found');
+      // Unauthenticated requests are rejected
+      expect((await fetch(`${baseUrl}/api/v1/imports`)).status).toBe(401);
+      expect((await fetch(`${baseUrl}/api/v1/imports/snapshot`)).status).toBe(401);
+      expect(
+        (
+          await fetch(`${baseUrl}/api/v1/imports`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
+          })
+        ).status,
+      ).toBe(401);
+
+      // Disallowed role is rejected with 403
+      const forbiddenRes = await fetch(`${baseUrl}/api/v1/imports`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${pharmacistToken}`,
+        },
+        body: JSON.stringify({}),
+      });
+      expect(forbiddenRes.status).toBe(403);
+
+      // Invalid referenceDate returns 400
+      const badDateRes = await fetch(`${baseUrl}/api/v1/imports`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${managerToken}`,
+        },
+        body: JSON.stringify({ referenceDate: '2026-02-29' }),
+      });
+      expect(badDateRes.status).toBe(400);
+
+      // Invalid duplicateBarcodePolicy returns 400
+      const badPolicyRes = await fetch(`${baseUrl}/api/v1/imports`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${managerToken}`,
+        },
+        body: JSON.stringify({ duplicateBarcodePolicy: 'ignore' }),
+      });
+      expect(badPolicyRes.status).toBe(400);
+
+      // Valid POST with queue wired returns 202 and enqueues BullMQ job
+      const queuedRes = await fetch(`${baseUrl}/api/v1/imports`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${managerToken}`,
+        },
+        body: JSON.stringify({
+          jobId: 'queued-job-1',
+          referenceDate: '2026-12-15',
+          duplicateBarcodePolicy: 'reject',
+        }),
+      });
+      expect(queuedRes.status).toBe(202);
+      const queuedBody = await queuedRes.json();
+      expect(queuedBody).toMatchObject({
+        jobId: 'queued-job-1',
+        status: 'queued',
+        statusUrl: '/api/v1/imports/queued-job-1',
+        reportUrl: '/api/v1/imports/queued-job-1/report',
+      });
+      expect(enqueued).toHaveLength(1);
+      expect(enqueued[0].data).toMatchObject({
+        jobId: 'queued-job-1',
+        companyId: 'greenkettle',
+        performedBy: 'pratik.singh',
+        referenceDate: '2026-12-15',
+        duplicateBarcodePolicy: 'reject',
+      });
+
+      // Job status endpoint returns queued, and report endpoint returns 409 while still queued
+      const statusRes = await fetch(`${baseUrl}/api/v1/imports/queued-job-1`, {
+        headers: { Authorization: `Bearer ${managerToken}` },
+      });
+      expect(statusRes.status).toBe(200);
+      expect((await statusRes.json()).status).toBe('queued');
+
+      const pendingReportRes = await fetch(`${baseUrl}/api/v1/imports/queued-job-1/report`, {
+        headers: { Authorization: `Bearer ${managerToken}` },
+      });
+      expect(pendingReportRes.status).toBe(409);
+
+      // Company isolation: another company gets 404 for greenkettle's job
+      const isolatedRes = await fetch(`${baseUrl}/api/v1/imports/gk-job-99/report`, {
+        headers: { Authorization: `Bearer ${otherCompanyToken}` },
+      });
+      expect(isolatedRes.status).toBe(404);
+      expect((await isolatedRes.json()).error).toBe('Not found');
+
+      // Health endpoint reports bullmq mode & bearer auth
+      const healthRes = await fetch(`${baseUrl}/api/v1/health`);
+      expect(await healthRes.json()).toMatchObject({
+        status: 'ok',
+        queueMode: 'bullmq',
+        authMode: 'bearer',
+      });
     } finally {
       server.close();
+      await (app.locals.close as (() => Promise<void>) | undefined)?.();
+    }
+  });
+
+  it('supports explicit synchronous mode when queue is null and refuses dev preview auth in production', async () => {
+    const dir = await makeTempDir();
+    const reportDir = await makeTempDir('stockroom-sync-reports-');
+    const filePath = await writeTestWorkbook(path.join(dir, 'sync-import.xlsx'), [
+      { itemNm: 'OMEPRAZOLE 20MG CAP 15S', barcd: '8907777777771', qtyWh: 14 },
+    ]);
+
+    const storage = new InMemoryImportStorage();
+    const app = await createApp({
+      storage,
+      queue: null,
+      authSecret,
+      defaultFilePath: filePath,
+      reportDir,
+      enableDevPreviewAuth: false,
+    });
+
+    const server = app.listen(0);
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const token = signAuthToken(
+      { userId: 'pratik.singh', companyId: 'greenkettle', role: 'WAREHOUSE_MANAGER' },
+      authSecret,
+    );
+
+    try {
+      const res = await fetch(`${baseUrl}/api/v1/imports`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ jobId: 'sync-job-1', referenceDate: '2026-12-15' }),
+      });
+      expect(res.status).toBe(201);
+      const body = await res.json();
+      expect(body.status).toBe('completed');
+      expect(body.summary.movementsPosted).toBe(1);
+
+      const snapshotRes = await fetch(`${baseUrl}/api/v1/imports/snapshot`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(snapshotRes.status).toBe(200);
+      expect(await snapshotRes.json()).toMatchObject({
+        items: 1,
+        batches: 1,
+        movements: 1,
+        totalStockUnits: 14,
+      });
+    } finally {
+      server.close();
+      await (app.locals.close as (() => Promise<void>) | undefined)?.();
+    }
+
+    const prevNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      await expect(
+        createApp({
+          storage,
+          queue: null,
+          enableDevPreviewAuth: true,
+        }),
+      ).rejects.toThrow(/ENABLE_DEV_PREVIEW_AUTH cannot be enabled in production/);
+    } finally {
+      process.env.NODE_ENV = prevNodeEnv;
     }
   });
 });

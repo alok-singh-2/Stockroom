@@ -5,6 +5,12 @@ import { DataLoadJobPayload } from './types';
 export const DATA_LOADER_QUEUE_NAME = 'stockroom-data-loader';
 
 export function createRedisConnection(): IORedis {
+  const redisUrl = process.env.REDIS_URL;
+  if (redisUrl) {
+    return new IORedis(redisUrl, {
+      maxRetriesPerRequest: null,
+    });
+  }
   return new IORedis({
     host: process.env.REDIS_HOST ?? '127.0.0.1',
     port: Number(process.env.REDIS_PORT ?? 6379),

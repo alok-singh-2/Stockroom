@@ -302,6 +302,24 @@
       nextBtn.disabled = currentPage >= totalPages;
     }
 
+    async function waitForJobCompletion(jobId) {
+      for (let attempt = 0; attempt < 120; attempt++) {
+        const res = await fetch(`/api/v1/imports/${encodeURIComponent(jobId)}`);
+        if (!res.ok) {
+          throw new Error(`Failed to check job status (${res.status})`);
+        }
+        const statusData = await res.json();
+        if (statusData.status === 'completed') {
+          return statusData;
+        }
+        if (statusData.status === 'failed') {
+          throw new Error(statusData.errorMessage || 'Import job failed');
+        }
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+      throw new Error('Timed out waiting for BullMQ import job');
+    }
+
     runBtn.addEventListener('click', async () => {
       runBtn.disabled = true;
       runBtn.textContent = 'Running...';
@@ -312,8 +330,18 @@
           body: JSON.stringify({ referenceDate: '2026-12-15' }),
         });
         const data = await res.json();
+        if (!res.ok) {
+          alert(data.error || `Request failed (${res.status})`);
+          return;
+        }
+        if (res.status === 202 || data.status === 'queued') {
+          runBtn.textContent = 'Queued (processing)...';
+          await waitForJobCompletion(data.jobId);
+        }
         await refreshSnapshot();
         await refreshJobs(data.jobId);
+      } catch (err) {
+        alert(err instanceof Error ? err.message : String(err));
       } finally {
         runBtn.disabled = false;
         runBtn.textContent = 'Run Data Load';
