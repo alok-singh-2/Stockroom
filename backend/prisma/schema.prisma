@@ -3,6 +3,8 @@
 
 // Get a free hosted Postgres database in seconds: `npx create-db`
 
+
+
 generator client {
   provider = "prisma-client"
   output   = "../generated/prisma"
@@ -10,4 +12,233 @@ generator client {
 
 datasource db {
   provider = "postgresql"
+}
+
+enum CompanyStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum SiteType {
+  PHARMACY
+  WAREHOUSE
+  OTHER
+}
+
+enum StockMovementType {
+  RECEIPT
+  ISSUE
+  TRANSFER_IN
+  TRANSFER_OUT
+  COUNT_ADJUSTMENT
+  SUPPLIER_RETURN
+  REVERSAL
+  OPENING_STOCK
+}
+
+enum ReservationStatus {
+  ACTIVE
+  RELEASED
+  CONSUMED
+}
+
+model Company {
+  id          String              @id @default(cuid())
+  name        String
+  status      CompanyStatus       @default(ACTIVE)
+  createdAt   DateTime            @default(now())
+  sites       Site[]
+  locations   Location[]
+  memberships CompanyMembership[]
+  items       Item[]
+  suppliers   Supplier[]
+  batches     Batch[]
+  movements  StockMovement[]
+  reservations StockReservation[]
+}
+
+model Site {
+  id        String   @id @default(cuid())
+  companyId String
+  code      String
+  name      String
+  siteType  SiteType @default(PHARMACY)
+  address   String?
+  isActive  Boolean  @default(true)
+  company   Company  @relation(fields: [companyId], references: [id])
+  locations Location[]
+  movements StockMovement[]
+  reservations StockReservation[]
+
+  @@unique([companyId, code])
+  @@index([companyId])
+}
+
+model Location {
+  id        String  @id @default(cuid())
+  companyId String
+  siteId    String
+  name      String
+  isActive  Boolean @default(true)
+  company   Company @relation(fields: [companyId], references: [id])
+  site      Site    @relation(fields: [siteId], references: [id])
+
+  @@index([companyId, siteId])
+}
+
+model User {
+  id          String              @id @default(cuid())
+  email       String              @unique
+  passwordHash String
+  name        String
+  isActive    Boolean             @default(true)
+  createdAt   DateTime            @default(now())
+  memberships CompanyMembership[]
+  createdReservations StockReservation[]
+  performedMovements StockMovement[]
+}
+
+model CompanyMembership {
+  id        String  @id @default(cuid())
+  companyId String
+  userId    String
+  role      String
+  isActive  Boolean @default(true)
+  company   Company @relation(fields: [companyId], references: [id])
+  user      User    @relation(fields: [userId], references: [id])
+
+  @@unique([companyId, userId])
+}
+
+model Item {
+  id          String   @id @default(cuid())
+  companyId   String
+  itemCode    String
+  name        String
+  genericName String?
+  barcode     String?
+  schedule    String?
+  baseUnit    String
+  manufacturer String?
+  form         String?
+  strength     String?
+  hsnCode      String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  company     Company  @relation(fields: [companyId], references: [id])
+  suppliers   ItemSupplier[]
+  batches     Batch[]
+  movements   StockMovement[]
+  reservations StockReservation[]
+
+  @@unique([companyId, itemCode])
+  @@index([companyId, name])
+  variants ItemVariant[]
+}
+
+model Supplier {
+  id           String   @id @default(cuid())
+  companyId    String
+  supplierCode String
+  name         String
+  contactDetails String?
+  isActive     Boolean  @default(true)
+  company      Company  @relation(fields: [companyId], references: [id])
+  items        ItemSupplier[]
+
+  @@unique([companyId, supplierCode])
+}
+
+model ItemSupplier {
+  id               String   @id @default(cuid())
+  companyId        String
+  itemId           String
+  supplierId       String
+  supplierItemCode String?
+  item             Item     @relation(fields: [itemId], references: [id])
+  supplier         Supplier @relation(fields: [supplierId], references: [id])
+
+  @@unique([companyId, itemId, supplierId])
+}
+
+model Batch {
+  id               String   @id @default(cuid())
+  companyId        String
+  itemId           String
+  batchNumber      String
+  expiryDate       DateTime @db.Date
+  receivedAt       DateTime @default(now())
+  costPerBaseUnit Decimal? @db.Decimal(12, 4)
+  company          Company  @relation(fields: [companyId], references: [id])
+  item             Item     @relation(fields: [itemId], references: [id])
+  movements        StockMovement[]
+  reservations     StockReservation[]
+
+  @@unique([companyId, itemId, batchNumber])
+  @@index([companyId, itemId, expiryDate, receivedAt])
+}
+
+model StockMovement {
+  id                 String            @id @default(cuid())
+  companyId          String
+  itemId             String
+  siteId             String
+  batchId            String
+  quantityDelta      Int
+  movementType       StockMovementType
+  referenceType      String?
+  referenceId        String?
+  reasonCode         String?
+  reasonNote         String?
+  performedBy        String?
+  idempotencyKey String?
+  occurredAt         DateTime          @default(now())
+  reversesMovementId String?           @unique
+  createdAt          DateTime          @default(now())
+  company            Company           @relation(fields: [companyId], references: [id])
+  item               Item              @relation(fields: [itemId], references: [id])
+  site               Site              @relation(fields: [siteId], references: [id])
+  batch              Batch             @relation(fields: [batchId], references: [id])
+  performer          User?             @relation(fields: [performedBy], references: [id])
+  reverses           StockMovement?    @relation("MovementReversal", fields: [reversesMovementId], references: [id])
+  reversedBy         StockMovement?    @relation("MovementReversal")
+
+  @@index([companyId, itemId, siteId, batchId])
+  @@index([occurredAt])
+  @@unique([companyId, idempotencyKey])
+}
+
+model StockReservation {
+  id               String            @id @default(cuid())
+  companyId        String
+  itemId           String
+  siteId           String
+  batchId          String
+  quantityReserved Int
+  sourceType       String
+  sourceId         String
+  status           ReservationStatus @default(ACTIVE)
+  createdBy        String?
+  createdAt        DateTime          @default(now())
+  releasedAt       DateTime?
+  company          Company           @relation(fields: [companyId], references: [id])
+  item             Item              @relation(fields: [itemId], references: [id])
+  site             Site              @relation(fields: [siteId], references: [id])
+  batch            Batch             @relation(fields: [batchId], references: [id])
+  creator          User?             @relation(fields: [createdBy], references: [id])
+
+  @@index([companyId, itemId, siteId, batchId, status])
+}
+model ItemVariant {
+  id            String   @id @default(cuid())
+  companyId     String
+  itemId        String
+  packLabel     String
+  unitsPerPack  Int
+  barcode       String?
+  isActive      Boolean  @default(true)
+  item          Item     @relation(fields: [itemId], references: [id])
+
+  @@unique([companyId, itemId, packLabel])
+  @@index([companyId, itemId])
 }
