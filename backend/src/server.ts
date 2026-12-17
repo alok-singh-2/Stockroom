@@ -1,7 +1,7 @@
 
 import express from "express";
 import organisationRoutes from "./modules/organisation/organisation.routes";
-
+import authRoutes from "./modules/auth/auth.routes";
 const app = express();
 
 app.use(express.json());
@@ -15,9 +15,11 @@ app.get("/", (req, res) => {
 
 // Organisation routes
 app.use("/api/organisations", organisationRoutes);
+app.use("/api/auth", authRoutes);
 
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
   console.log(`StockRoom API running on port ${PORT}`);
 });
+
