@@ -10,6 +10,7 @@ import {
   resolveAuthSecret,
 } from './lib/auth';
 import { createPrismaClient } from './lib/prisma';
+import { createV1AuthRouter } from './modules/auth/v1AuthRouter';
 import { bootstrapGreenkettleCompany } from './modules/data-loader/bootstrapGreenkettle';
 import {
   createDataLoaderQueue,
@@ -20,6 +21,14 @@ import { InMemoryImportStorage } from './modules/data-loader/inMemoryStorage';
 import { PrismaImportStorage } from './modules/data-loader/prismaStorage';
 import { createDataLoaderRouter } from './modules/data-loader/router';
 import { DataLoadJobPayload, ImportStoragePort } from './modules/data-loader/types';
+import { InMemoryInventoryStore } from './modules/inventory/inMemoryInventoryStore';
+import { PrismaInventoryStore } from './modules/inventory/prismaInventoryStore';
+import { InventoryStorePort, StockUpdateListener } from './modules/inventory/types';
+import {
+  createPurchaseOrdersRouter,
+  createReceiptsRouter,
+} from './modules/receiving/router';
+import { createStockRouter } from './modules/stock/stockRouter';
 
 const PORT = Number(process.env.PORT ?? 3000);
 const DEFAULT_FILE_PATH = path.resolve(
@@ -31,6 +40,8 @@ const PUBLIC_DIR = path.resolve(__dirname, '../public');
 
 export interface CreateAppOptions {
   storage?: ImportStoragePort;
+  inventoryStore?: InventoryStorePort;
+  onStockUpdated?: StockUpdateListener;
   queue?: Pick<Queue<DataLoadJobPayload>, 'add'> | null;
   authMiddleware?: RequestHandler;
   authSecret?: string;
@@ -44,46 +55,37 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Express
   const app = express();
   const usePostgres =
     !options.storage &&
+    !options.inventoryStore &&
     Boolean(process.env.DATABASE_URL) &&
     process.env.USE_IN_MEMORY !== 'true';
 
   let storage: ImportStoragePort;
+  let inventoryStore: InventoryStorePort;
   let companyId = 'greenkettle';
   let userId = 'pratik.singh';
   let verifyMembership = options.verifyMembership;
   let closePrisma: (() => Promise<void>) | undefined;
 
-  if (options.storage) {
-    storage = options.storage;
-  } else if (usePostgres) {
+  if (usePostgres) {
     const { prisma, pool } = createPrismaClient();
     const boot = await bootstrapGreenkettleCompany(prisma);
     companyId = boot.companyId;
     userId = boot.loaderUserId;
     storage = new PrismaImportStorage(prisma);
+    inventoryStore = new PrismaInventoryStore(prisma);
     if (!verifyMembership) {
-      verifyMembership = async (sub, compId) => {
-        const membership = await prisma.companyMembership.findUnique({
-          where: {
-            companyId_userId: {
-              companyId: compId,
-              userId: sub,
-            },
-          },
-          include: { user: { select: { isActive: true } } },
-        });
-        if (!membership || !membership.user.isActive) {
-          return null;
-        }
-        return { role: membership.role, isActive: membership.isActive };
-      };
+      verifyMembership = (sub, compId) => inventoryStore.verifyMembership(sub, compId);
     }
     closePrisma = async () => {
       await prisma.$disconnect();
       await pool.end();
     };
   } else {
-    storage = new InMemoryImportStorage();
+    storage = options.storage ?? new InMemoryImportStorage();
+    inventoryStore = options.inventoryStore ?? new InMemoryInventoryStore();
+    if (options.inventoryStore && !verifyMembership) {
+      verifyMembership = (sub, compId) => inventoryStore.verifyMembership(sub, compId);
+    }
   }
 
   const enableDevPreviewAuth =
@@ -93,8 +95,19 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Express
     throw new Error('ENABLE_DEV_PREVIEW_AUTH cannot be enabled in production');
   }
 
+  if (
+    enableDevPreviewAuth &&
+    !usePostgres &&
+    !options.inventoryStore &&
+    inventoryStore instanceof InMemoryInventoryStore
+  ) {
+    inventoryStore.seedDefaultGreenkettlePreview();
+  }
+
   let authMode: 'bearer' | 'dev-preview' | 'custom' = 'bearer';
   let authMiddleware: RequestHandler;
+
+  const authSecret = resolveAuthSecret(options.authSecret);
 
   if (options.authMiddleware) {
     authMiddleware = options.authMiddleware;
@@ -110,9 +123,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Express
       next();
     };
   } else {
-    const secret = resolveAuthSecret(options.authSecret);
     authMiddleware = createBearerAuthMiddleware({
-      secret,
+      secret: authSecret,
       verifyMembership,
     });
   }
@@ -171,6 +183,16 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Express
       authMode,
     });
   });
+
+  app.use('/api/v1/auth/me', authMiddleware);
+  app.use('/api/v1/auth', createV1AuthRouter({ store: inventoryStore, authSecret }));
+  app.use('/api/v1/purchase-orders', authMiddleware, createPurchaseOrdersRouter({ store: inventoryStore }));
+  app.use(
+    '/api/v1/receipts',
+    authMiddleware,
+    createReceiptsRouter({ store: inventoryStore, onStockUpdated: options.onStockUpdated }),
+  );
+  app.use('/api/v1', authMiddleware, createStockRouter({ store: inventoryStore }));
 
   app.get('/api/v1/imports/snapshot', authMiddleware, async (req, res) => {
     const auth = (req as AuthenticatedRequest).auth;

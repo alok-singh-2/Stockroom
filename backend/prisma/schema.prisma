@@ -55,6 +55,8 @@ model Company {
   batches     Batch[]
   movements  StockMovement[]
   reservations StockReservation[]
+  purchaseOrders PurchaseOrder[]
+  receipts   Receipt[]
 }
 
 model Site {
@@ -69,6 +71,8 @@ model Site {
   locations Location[]
   movements StockMovement[]
   reservations StockReservation[]
+  purchaseOrders PurchaseOrder[]
+  receipts  Receipt[]
 
   @@unique([companyId, code])
   @@index([companyId])
@@ -96,6 +100,8 @@ model User {
   memberships CompanyMembership[]
   createdReservations StockReservation[]
   performedMovements StockMovement[]
+  createdPurchaseOrders PurchaseOrder[]
+  receivedReceipts Receipt[]
 }
 
 model CompanyMembership {
@@ -130,6 +136,8 @@ model Item {
   batches     Batch[]
   movements   StockMovement[]
   reservations StockReservation[]
+  purchaseOrderLines PurchaseOrderLine[]
+  receiptLines ReceiptLine[]
 
   @@unique([companyId, itemCode])
   @@index([companyId, name])
@@ -145,6 +153,8 @@ model Supplier {
   isActive     Boolean  @default(true)
   company      Company  @relation(fields: [companyId], references: [id])
   items        ItemSupplier[]
+  purchaseOrders PurchaseOrder[]
+  receipts     Receipt[]
 
   @@unique([companyId, supplierCode])
 }
@@ -169,10 +179,15 @@ model Batch {
   expiryDate       DateTime @db.Date
   receivedAt       DateTime @default(now())
   costPerBaseUnit Decimal? @db.Decimal(12, 4)
+  isRecalled       Boolean  @default(false) @map("is_recalled")
+  recalledAt       DateTime? @map("recalled_at")
+  recalledBy       String?  @map("recalled_by")
+  recallReason     String?  @map("recall_reason")
   company          Company  @relation(fields: [companyId], references: [id])
   item             Item     @relation(fields: [itemId], references: [id])
   movements        StockMovement[]
   reservations     StockReservation[]
+  receiptLines     ReceiptLine[]
 
   @@unique([companyId, itemId, batchNumber])
   @@index([companyId, itemId, expiryDate, receivedAt])
@@ -238,6 +253,7 @@ model ItemVariant {
   barcode       String?
   isActive      Boolean  @default(true)
   item          Item     @relation(fields: [itemId], references: [id])
+  purchaseOrderLines PurchaseOrderLine[]
 
   @@unique([companyId, itemId, packLabel])
   @@index([companyId, itemId])
@@ -313,4 +329,107 @@ model ImportStagingRow {
 
   @@unique([companyId, importJobId, rowNumber])
   @@map("import_staging_rows")
+}
+
+enum PurchaseOrderStatus {
+  OPEN
+  PARTIALLY_RECEIVED
+  RECEIVED
+  CANCELLED
+}
+
+model PurchaseOrder {
+  id         String              @id @default(cuid())
+  companyId  String              @map("company_id")
+  poNumber   String              @map("po_number")
+  supplierId String              @map("supplier_id")
+  siteId     String              @map("site_id")
+  status     PurchaseOrderStatus @default(OPEN)
+  notes      String?
+  createdBy  String              @map("created_by")
+  createdAt  DateTime            @default(now()) @map("created_at")
+  updatedAt  DateTime            @updatedAt @map("updated_at")
+  company    Company             @relation(fields: [companyId], references: [id])
+  supplier   Supplier            @relation(fields: [supplierId], references: [id])
+  site       Site                @relation(fields: [siteId], references: [id])
+  creator    User                @relation(fields: [createdBy], references: [id])
+  lines      PurchaseOrderLine[]
+  receipts   Receipt[]
+
+  @@unique([companyId, id])
+  @@unique([companyId, poNumber])
+  @@index([companyId, createdAt])
+  @@map("purchase_orders")
+}
+
+model PurchaseOrderLine {
+  id                String        @id @default(cuid())
+  companyId         String        @map("company_id")
+  purchaseOrderId   String        @map("purchase_order_id")
+  itemId            String        @map("item_id")
+  variantId         String?       @map("variant_id")
+  packLabel         String?       @map("pack_label")
+  unitsPerPack      Int           @default(1) @map("units_per_pack")
+  orderedPacks      Int?          @map("ordered_packs")
+  orderedBaseUnits  Int           @map("ordered_base_units")
+  receivedBaseUnits Int           @default(0) @map("received_base_units")
+  unitCostPerPack   Decimal?      @map("unit_cost_per_pack") @db.Decimal(12, 2)
+  purchaseOrder     PurchaseOrder @relation(fields: [companyId, purchaseOrderId], references: [companyId, id], onDelete: Cascade)
+  item              Item          @relation(fields: [itemId], references: [id])
+  variant           ItemVariant?  @relation(fields: [variantId], references: [id])
+  receiptLines      ReceiptLine[]
+
+  @@index([companyId, purchaseOrderId])
+  @@map("purchase_order_lines")
+}
+
+model Receipt {
+  id                String        @id @default(cuid())
+  companyId         String        @map("company_id")
+  receiptNumber     String        @map("receipt_number")
+  purchaseOrderId   String        @map("purchase_order_id")
+  siteId            String        @map("site_id")
+  supplierId        String        @map("supplier_id")
+  supplierInvoiceNo String?       @map("supplier_invoice_no")
+  idempotencyKey    String?       @map("idempotency_key")
+  notes             String?
+  receivedBy        String        @map("received_by")
+  receivedAt        DateTime      @default(now()) @map("received_at")
+  createdAt         DateTime      @default(now()) @map("created_at")
+  company           Company       @relation(fields: [companyId], references: [id])
+  purchaseOrder     PurchaseOrder @relation(fields: [companyId, purchaseOrderId], references: [companyId, id])
+  site              Site          @relation(fields: [siteId], references: [id])
+  supplier          Supplier      @relation(fields: [supplierId], references: [id])
+  receiver          User          @relation(fields: [receivedBy], references: [id])
+  lines             ReceiptLine[]
+
+  @@unique([companyId, id])
+  @@unique([companyId, receiptNumber])
+  @@unique([companyId, idempotencyKey])
+  @@index([companyId, purchaseOrderId])
+  @@map("receipts")
+}
+
+model ReceiptLine {
+  id                  String            @id @default(cuid())
+  companyId           String            @map("company_id")
+  receiptId           String            @map("receipt_id")
+  purchaseOrderLineId String            @map("purchase_order_line_id")
+  itemId              String            @map("item_id")
+  batchId             String            @map("batch_id")
+  batchNumber         String            @map("batch_number")
+  expiryDate          DateTime          @map("expiry_date") @db.Date
+  packLabel           String?           @map("pack_label")
+  unitsPerPack        Int               @default(1) @map("units_per_pack")
+  receivedPacks       Int?              @map("received_packs")
+  quantityBaseUnits   Int               @map("quantity_base_units")
+  costPerPack         Decimal?          @map("cost_per_pack") @db.Decimal(12, 2)
+  costPerBaseUnit     Decimal?          @map("cost_per_base_unit") @db.Decimal(12, 4)
+  receipt             Receipt           @relation(fields: [companyId, receiptId], references: [companyId, id], onDelete: Cascade)
+  purchaseOrderLine   PurchaseOrderLine @relation(fields: [purchaseOrderLineId], references: [id])
+  item                Item              @relation(fields: [itemId], references: [id])
+  batch               Batch             @relation(fields: [batchId], references: [id])
+
+  @@index([companyId, receiptId])
+  @@map("receipt_lines")
 }

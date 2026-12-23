@@ -5,6 +5,7 @@ export interface AuthContext {
   userId: string;
   companyId: string;
   role: string;
+  siteIds?: string[];
 }
 
 export interface AuthenticatedRequest extends Request {
@@ -15,6 +16,7 @@ export interface AuthTokenPayload {
   sub: string;
   companyId: string;
   role: string;
+  siteIds?: string[];
   iat: number;
   exp: number;
 }
@@ -22,7 +24,27 @@ export interface AuthTokenPayload {
 export type MembershipVerifier = (
   userId: string,
   companyId: string,
-) => Promise<{ role: string; isActive: boolean } | null>;
+) => Promise<{ role: string; isActive: boolean; siteIds?: string[] } | null>;
+
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') {
+    return false;
+  }
+  const [, salt, hexDigest] = parts;
+  if (!salt || !hexDigest) {
+    return false;
+  }
+  const expected = Buffer.from(hexDigest, 'hex');
+  const actual = crypto.scryptSync(password, salt, 64);
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+}
 
 function toBase64Url(input: Buffer | string): string {
   return Buffer.from(input)
@@ -39,7 +61,7 @@ function fromBase64Url(input: string): Buffer {
 }
 
 export function signAuthToken(
-  claims: { userId: string; companyId: string; role: string },
+  claims: { userId: string; companyId: string; role: string; siteIds?: string[] },
   secret: string,
   ttlSeconds = 3600,
 ): string {
@@ -49,6 +71,7 @@ export function signAuthToken(
     sub: claims.userId,
     companyId: claims.companyId,
     role: claims.role,
+    ...(claims.siteIds ? { siteIds: claims.siteIds } : {}),
     iat: now,
     exp: now + ttlSeconds,
   };
@@ -137,6 +160,7 @@ export function createBearerAuthMiddleware(options: {
     }
 
     let role = payload.role;
+    let siteIds = payload.siteIds;
     if (verifyMembership) {
       const membership = await verifyMembership(payload.sub, payload.companyId);
       if (!membership || !membership.isActive) {
@@ -144,12 +168,16 @@ export function createBearerAuthMiddleware(options: {
         return;
       }
       role = membership.role;
+      if (membership.siteIds !== undefined) {
+        siteIds = membership.siteIds;
+      }
     }
 
     (req as AuthenticatedRequest).auth = {
       userId: payload.sub,
       companyId: payload.companyId,
       role,
+      ...(siteIds ? { siteIds } : {}),
     };
     next();
   };
