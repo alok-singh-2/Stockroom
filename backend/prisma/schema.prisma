@@ -55,6 +55,8 @@ model Company {
   batches     Batch[]
   movements  StockMovement[]
   reservations StockReservation[]
+
+  purchaseOrders PurchaseOrder[]
 }
 
 model Site {
@@ -130,6 +132,8 @@ model Item {
   batches     Batch[]
   movements   StockMovement[]
   reservations StockReservation[]
+  
+  purchaseOrderItems PurchaseOrderItem[]
 
   @@unique([companyId, itemCode])
   @@index([companyId, name])
@@ -145,6 +149,8 @@ model Supplier {
   isActive     Boolean  @default(true)
   company      Company  @relation(fields: [companyId], references: [id])
   items        ItemSupplier[]
+  
+   purchaseOrders PurchaseOrder[]
 
   @@unique([companyId, supplierCode])
 }
@@ -241,4 +247,67 @@ model ItemVariant {
 
   @@unique([companyId, itemId, packLabel])
   @@index([companyId, itemId])
+}
+
+
+enum PurchaseOrderStatus {
+  OPEN
+  PARTIALLY_RECEIVED
+  RECEIVED
+  CANCELLED
+}
+
+model PurchaseOrder {
+  id          String              @id @default(cuid())
+  companyId   String
+  supplierId  String
+  poNumber    String
+  status      PurchaseOrderStatus @default(OPEN)
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
+
+  company     Company             @relation(fields: [companyId], references: [id])
+  supplier    Supplier            @relation(fields: [supplierId], references: [id])
+  items       PurchaseOrderItem[]
+  receipts    Receipt[]
+
+  @@unique([companyId, poNumber])
+  @@index([companyId, status])
+}
+
+model PurchaseOrderItem {
+  id              String        @id @default(cuid())
+  purchaseOrderId String
+  itemId          String
+  orderedQuantity Int
+  receivedQuantity Int          @default(0)
+
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id])
+  item            Item          @relation(fields: [itemId], references: [id])
+  receiptItems    ReceiptItem[]
+
+  @@index([purchaseOrderId])
+}
+
+model Receipt {
+  id              String        @id @default(cuid())
+  purchaseOrderId String
+  receiptNumber   String        @unique
+  receivedAt      DateTime      @default(now())
+
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id])
+  items           ReceiptItem[]
+}
+
+model ReceiptItem {
+  id                  String            @id @default(cuid())
+  receiptId           String
+  purchaseOrderItemId String
+  quantityReceived    Int
+
+  receipt             Receipt           @relation(fields: [receiptId], references: [id])
+  purchaseOrderItem   PurchaseOrderItem @relation(fields: [purchaseOrderItemId], references: [id])
+
+  @@index([receiptId])
+  @@index([purchaseOrderItemId])
 }
